@@ -6,7 +6,6 @@ description = "Minisign signature verification for files and streams with Ed2551
 readme = "README.md"
 keywords = ["minisign", "ed25519", "signatures", "verification", "streaming"]
 license = "MIT"
-homepage = "https://github.com/jedisct1/rust-minisign-verify"
 repository = "https://github.com/jedisct1/rust-minisign-verify"
 categories = ["cryptography"]
 edition = "2018"
