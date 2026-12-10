@@ -113,9 +113,12 @@ use base64::{Base64, Decoder};
 
 use crate::crypto::blake2b::{Blake2b, BLAKE2B_OUTBYTES};
 use crate::crypto::ed25519;
+use crate::crypto::{sha256, slh_dsa};
 
 const SIGALG: [u8; 2] = *b"Ed";
 const SIGALG_PREHASHED: [u8; 2] = *b"ED";
+const SIGALG_SLHDSA: [u8; 2] = *b"SL";
+const SLHDSA_CTX: &[u8] = b"minisign";
 
 #[derive(Debug)]
 pub enum Error {
@@ -208,7 +211,14 @@ pub struct PublicKey {
 pub struct StreamVerifier<'a> {
     public_key: &'a PublicKey,
     signature: &'a Signature,
-    hasher: Blake2b,
+    hasher: StreamHasher,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum StreamHasher {
+    Blake2b(Blake2b),
+    Sha256(sha256::Hash),
 }
 
 /// A Minisign signature
@@ -225,10 +235,18 @@ pub struct StreamVerifier<'a> {
 pub struct Signature {
     untrusted_comment: String,
     key_id: [u8; 8],
-    signature: [u8; 64],
     trusted_comment: String,
-    global_signature: [u8; 64],
-    is_prehashed: bool,
+    data: SignatureData,
+}
+
+#[derive(Clone)]
+enum SignatureData {
+    Ed25519 {
+        signature: [u8; 64],
+        global_signature: [u8; 64],
+        is_prehashed: bool,
+    },
+    SlhDsa(Box<[u8; slh_dsa::SIGNATURE_BYTES]>),
 }
 
 impl Signature {
@@ -236,38 +254,50 @@ impl Signature {
     pub fn decode(lines_str: &str) -> Result<Self, Error> {
         let mut lines = lines_str.lines();
         let untrusted_comment = lines.next().ok_or(Error::InvalidEncoding)?.to_string();
-        let bin1 = Base64::decode_to_vec(lines.next().ok_or(Error::InvalidEncoding)?)?;
-        if bin1.len() != 74 {
-            return Err(Error::InvalidEncoding);
-        }
-        let trusted_comment = lines.next().ok_or(Error::InvalidEncoding)?.to_string();
-        let bin2 = Base64::decode_to_vec(lines.next().ok_or(Error::InvalidEncoding)?)?;
-        if bin2.len() != 64 {
-            return Err(Error::InvalidEncoding);
-        }
-        if !trusted_comment.starts_with("trusted comment: ") {
+        let mut bin1 = [0u8; 10 + slh_dsa::SIGNATURE_BYTES];
+        let bin1 = Base64::decode(&mut bin1, lines.next().ok_or(Error::InvalidEncoding)?)?;
+        if bin1.len() < 10 {
             return Err(Error::InvalidEncoding);
         }
         let mut signature_algorithm = [0u8; 2];
         signature_algorithm.copy_from_slice(&bin1[0..2]);
         let mut key_id = [0u8; 8];
         key_id.copy_from_slice(&bin1[2..10]);
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(&bin1[10..74]);
-        let mut global_signature = [0u8; 64];
-        global_signature.copy_from_slice(&bin2);
-        let is_prehashed = match signature_algorithm {
-            SIGALG => false,
-            SIGALG_PREHASHED => true,
+        let sig = &bin1[10..];
+        match signature_algorithm {
+            SIGALG | SIGALG_PREHASHED if sig.len() == 64 => {}
+            SIGALG_SLHDSA if sig.len() == slh_dsa::SIGNATURE_BYTES => {}
+            SIGALG | SIGALG_PREHASHED | SIGALG_SLHDSA => return Err(Error::InvalidEncoding),
             _ => return Err(Error::UnsupportedAlgorithm),
+        };
+        let trusted_comment = lines.next().ok_or(Error::InvalidEncoding)?.to_string();
+        if !trusted_comment.starts_with("trusted comment: ") {
+            return Err(Error::InvalidEncoding);
+        }
+        let data = if signature_algorithm == SIGALG_SLHDSA {
+            let mut signature = Box::new([0u8; slh_dsa::SIGNATURE_BYTES]);
+            signature.copy_from_slice(sig);
+            SignatureData::SlhDsa(signature)
+        } else {
+            let bin2 = Base64::decode_to_vec(lines.next().ok_or(Error::InvalidEncoding)?)?;
+            if bin2.len() != 64 {
+                return Err(Error::InvalidEncoding);
+            }
+            let mut signature = [0u8; 64];
+            signature.copy_from_slice(sig);
+            let mut global_signature = [0u8; 64];
+            global_signature.copy_from_slice(&bin2);
+            SignatureData::Ed25519 {
+                signature,
+                global_signature,
+                is_prehashed: signature_algorithm == SIGALG_PREHASHED,
+            }
         };
         Ok(Signature {
             untrusted_comment,
             key_id,
-            signature,
             trusted_comment,
-            global_signature,
-            is_prehashed,
+            data,
         })
     }
 
@@ -298,7 +328,7 @@ impl PublicKey {
         let mut signature_algorithm = [0u8; 2];
         signature_algorithm.copy_from_slice(&bin[0..2]);
         match signature_algorithm {
-            SIGALG | SIGALG_PREHASHED => {}
+            SIGALG | SIGALG_PREHASHED | SIGALG_SLHDSA => {}
             _ => return Err(Error::UnsupportedAlgorithm),
         };
         let mut key_id = [0u8; 8];
@@ -335,15 +365,31 @@ impl PublicKey {
         self.untrusted_comment.as_deref()
     }
 
-    fn verify_ed25519(&self, bin: &[u8], signature: &Signature) -> Result<(), Error> {
-        if !ed25519::verify(bin, &self.key, &signature.signature) {
+    fn verify_ed25519(
+        &self,
+        bin: &[u8],
+        signature: &[u8; 64],
+        global_signature: &[u8; 64],
+        trusted_comment: &str,
+    ) -> Result<(), Error> {
+        if !ed25519::verify(bin, &self.key, signature) {
             return Err(Error::InvalidSignature);
         }
-        let trusted_comment_bin = signature.trusted_comment().as_bytes();
-        let mut global = Vec::with_capacity(signature.signature.len() + trusted_comment_bin.len());
-        global.extend_from_slice(&signature.signature[..]);
-        global.extend_from_slice(trusted_comment_bin);
-        if !ed25519::verify(&global, &self.key, &signature.global_signature) {
+        let global = [&signature[..], trusted_comment.as_bytes()].concat();
+        if !ed25519::verify(&global, &self.key, global_signature) {
+            return Err(Error::InvalidSignature);
+        }
+        Ok(())
+    }
+
+    fn verify_slh_dsa(
+        &self,
+        digest: &[u8; 32],
+        trusted_comment: &str,
+        sig: &[u8; slh_dsa::SIGNATURE_BYTES],
+    ) -> Result<(), Error> {
+        let msg = [&digest[..], trusted_comment.as_bytes()].concat();
+        if !slh_dsa::verify(&self.key, &msg, SLHDSA_CTX, sig) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -358,20 +404,37 @@ impl PublicKey {
         signature: &Signature,
         allow_legacy: bool,
     ) -> Result<(), Error> {
+        if (self.signature_algorithm == SIGALG_SLHDSA)
+            != matches!(signature.data, SignatureData::SlhDsa(_))
+        {
+            return Err(Error::UnexpectedAlgorithm);
+        }
         if self.key_id != signature.key_id {
             return Err(Error::UnexpectedKeyId);
         }
-        let mut h;
-        let bin = if signature.is_prehashed {
-            h = vec![0u8; BLAKE2B_OUTBYTES];
-            Blake2b::blake2b(&mut h, bin);
-            &h
-        } else if !allow_legacy {
-            return Err(Error::UnexpectedAlgorithm);
-        } else {
-            bin
-        };
-        self.verify_ed25519(bin, signature)
+        match &signature.data {
+            SignatureData::SlhDsa(sig) => {
+                let digest = sha256::Hash::new().chain_update(bin).finalize();
+                self.verify_slh_dsa(&digest, signature.trusted_comment(), sig)
+            }
+            SignatureData::Ed25519 {
+                signature: sig,
+                global_signature,
+                is_prehashed,
+            } => {
+                let mut h;
+                let bin = if *is_prehashed {
+                    h = vec![0u8; BLAKE2B_OUTBYTES];
+                    Blake2b::blake2b(&mut h, bin);
+                    &h
+                } else if !allow_legacy {
+                    return Err(Error::UnexpectedAlgorithm);
+                } else {
+                    bin
+                };
+                self.verify_ed25519(bin, sig, global_signature, signature.trusted_comment())
+            }
+        }
     }
 
     /// Sets up a stream verifier that can be use iteratively.
@@ -379,13 +442,24 @@ impl PublicKey {
         &'a self,
         signature: &'a Signature,
     ) -> Result<StreamVerifier<'a>, Error> {
+        if (self.signature_algorithm == SIGALG_SLHDSA)
+            != matches!(signature.data, SignatureData::SlhDsa(_))
+        {
+            return Err(Error::UnexpectedAlgorithm);
+        }
         if self.key_id != signature.key_id {
             return Err(Error::UnexpectedKeyId);
         }
-        if !signature.is_prehashed {
-            return Err(Error::UnsupportedLegacyMode);
-        }
-        let hasher = Blake2b::new(BLAKE2B_OUTBYTES);
+        let hasher = match signature.data {
+            SignatureData::SlhDsa(_) => StreamHasher::Sha256(sha256::Hash::new()),
+            SignatureData::Ed25519 {
+                is_prehashed: true, ..
+            } => StreamHasher::Blake2b(Blake2b::new(BLAKE2B_OUTBYTES)),
+            SignatureData::Ed25519 {
+                is_prehashed: false,
+                ..
+            } => return Err(Error::UnsupportedLegacyMode),
+        };
         Ok(StreamVerifier {
             public_key: self,
             signature,
@@ -400,7 +474,10 @@ impl StreamVerifier<'_> {
     /// This method can be called multiple times with different chunks of the file
     /// to be verified. The chunks will be hashed incrementally.
     pub fn update(&mut self, buf: &[u8]) {
-        self.hasher.update(buf);
+        match &mut self.hasher {
+            StreamHasher::Blake2b(hasher) => hasher.update(buf),
+            StreamHasher::Sha256(hasher) => hasher.update(buf),
+        }
     }
 
     /// Finalize the verification process
@@ -410,9 +487,26 @@ impl StreamVerifier<'_> {
     ///
     /// Returns `Ok(())` if the signature is valid, or an error otherwise.
     pub fn finalize(&mut self) -> Result<(), Error> {
-        let mut bin = vec![0u8; BLAKE2B_OUTBYTES];
-        self.hasher.finalize(&mut bin);
-        self.public_key.verify_ed25519(&bin, self.signature)
+        let trusted_comment = self.signature.trusted_comment();
+        match (&mut self.hasher, &self.signature.data) {
+            (StreamHasher::Sha256(hasher), SignatureData::SlhDsa(sig)) => self
+                .public_key
+                .verify_slh_dsa(&hasher.finalize(), trusted_comment, sig),
+            (
+                StreamHasher::Blake2b(hasher),
+                SignatureData::Ed25519 {
+                    signature,
+                    global_signature,
+                    ..
+                },
+            ) => {
+                let mut bin = [0u8; BLAKE2B_OUTBYTES];
+                hasher.finalize(&mut bin);
+                self.public_key
+                    .verify_ed25519(&bin, signature, global_signature, trusted_comment)
+            }
+            _ => Err(Error::UnexpectedAlgorithm),
+        }
     }
 }
 
@@ -528,11 +622,127 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         stream_verifier.finalize().expect("Signature didn't verify");
     }
 
+    const SLHDSA_PK: &str = "U0wBI0VniavN7yAhIiMkJSYnKCkqKywtLi+ZDOYph5KxKIRqjko6aJVM";
+    const SLHDSA_SIG: &str = include_str!("testvectors/slh-dsa-sha2-128s.minisig");
     const ED25519_PK: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
     const ED25519_LEGACY_SIG: &str = "untrusted comment: signature from minisign secret key
 RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=
 trusted comment: timestamp:1555779966\tfile:test
 QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
+    const ED25519_PREHASHED_SIG: &str = "untrusted comment: signature from minisign secret key
+RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=
+trusted comment: timestamp:1556193335\tfile:test
+y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==";
+
+    fn b64(bin: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bin.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, &b)| acc | (b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn verify_slh_dsa() {
+        let public_key = PublicKey::decode(&format!(
+            "untrusted comment: minisign public key EFCDAB8967452301\n{}\n",
+            SLHDSA_PK
+        ))
+        .expect("Unable to decode the public key");
+        assert_eq!(
+            public_key.untrusted_comment(),
+            Some("untrusted comment: minisign public key EFCDAB8967452301")
+        );
+        let signature = Signature::decode(SLHDSA_SIG).expect("Unable to decode the signature");
+        assert_eq!(
+            signature.untrusted_comment(),
+            "untrusted comment: signature from minizign secret key"
+        );
+        assert_eq!(
+            signature.trusted_comment(),
+            "timestamp:1770197043\tfile:test\thashed"
+        );
+        for allow_legacy in [false, true] {
+            public_key
+                .verify(b"test", &signature, allow_legacy)
+                .expect("Signature didn't verify");
+        }
+        assert!(matches!(
+            public_key.verify(b"Test", &signature, false),
+            Err(Error::InvalidSignature)
+        ));
+
+        let modified = Signature::decode(&SLHDSA_SIG.replace("file:test", "file:Test"))
+            .expect("Unable to decode the signature");
+        assert!(matches!(
+            public_key.verify(b"test", &modified, false),
+            Err(Error::InvalidSignature)
+        ));
+
+        let other_key = PublicKey {
+            key_id: [0; 8],
+            ..public_key
+        };
+        assert!(matches!(
+            other_key.verify(b"test", &signature, false),
+            Err(Error::UnexpectedKeyId)
+        ));
+        assert!(matches!(
+            other_key.verify_stream(&signature),
+            Err(Error::UnexpectedKeyId)
+        ));
+    }
+
+    #[test]
+    fn verify_stream_slh_dsa() {
+        let public_key =
+            PublicKey::from_base64(SLHDSA_PK).expect("Unable to decode the public key");
+        let signature = Signature::decode(SLHDSA_SIG).expect("Unable to decode the signature");
+        let mut stream_verifier = public_key
+            .verify_stream(&signature)
+            .expect("Can't extract StreamerVerifier");
+        stream_verifier.update(b"t");
+        stream_verifier.update(b"");
+        stream_verifier.update(b"est");
+        stream_verifier.finalize().expect("Signature didn't verify");
+        stream_verifier.finalize().expect("Signature didn't verify");
+
+        let mut stream_verifier = public_key
+            .verify_stream(&signature)
+            .expect("Can't extract StreamerVerifier");
+        stream_verifier.update(b"Test");
+        assert!(matches!(
+            stream_verifier.finalize(),
+            Err(Error::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn slh_dsa_line_endings_and_trailing_lines() {
+        let public_key =
+            PublicKey::from_base64(SLHDSA_PK).expect("Unable to decode the public key");
+        for file in [
+            SLHDSA_SIG.replace('\n', "\r\n"),
+            format!("{}extra line\nanother one\n", SLHDSA_SIG),
+        ] {
+            let signature = Signature::decode(&file).expect("Unable to decode the signature");
+            public_key
+                .verify(b"test", &signature, false)
+                .expect("Signature didn't verify");
+        }
+    }
 
     #[test]
     fn legacy_ed25519_requires_allow_legacy() {
@@ -548,5 +758,111 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             public_key.verify_stream(&signature),
             Err(Error::UnsupportedLegacyMode)
         ));
+    }
+
+    #[test]
+    fn cross_algorithm_signatures_are_rejected() {
+        let ed25519_pk =
+            PublicKey::from_base64(ED25519_PK).expect("Unable to decode the public key");
+        let slh_dsa_pk =
+            PublicKey::from_base64(SLHDSA_PK).expect("Unable to decode the public key");
+        let ed25519_sig =
+            Signature::decode(ED25519_PREHASHED_SIG).expect("Unable to decode the signature");
+        let slh_dsa_sig = Signature::decode(SLHDSA_SIG).expect("Unable to decode the signature");
+
+        // Same key bytes and key ID, only the algorithm tag differs.
+        let ed25519_as_slh_dsa = PublicKey {
+            signature_algorithm: SIGALG_SLHDSA,
+            ..ed25519_pk
+        };
+        let slh_dsa_as_ed25519 = PublicKey {
+            signature_algorithm: SIGALG,
+            ..slh_dsa_pk.clone()
+        };
+        assert_ne!(slh_dsa_as_ed25519, slh_dsa_pk);
+        for (pk, sig) in [
+            (&ed25519_as_slh_dsa, &ed25519_sig),
+            (&slh_dsa_as_ed25519, &slh_dsa_sig),
+        ] {
+            assert!(matches!(
+                pk.verify(b"test", sig, true),
+                Err(Error::UnexpectedAlgorithm)
+            ));
+            assert!(matches!(
+                pk.verify_stream(sig),
+                Err(Error::UnexpectedAlgorithm)
+            ));
+        }
+    }
+
+    #[test]
+    fn unknown_algorithms_are_rejected() {
+        let mut bin = Base64::decode_to_vec(ED25519_PK).unwrap();
+        bin[..2].copy_from_slice(b"XX");
+        assert!(matches!(
+            PublicKey::from_base64(&b64(&bin)),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+
+        for file in [ED25519_PREHASHED_SIG, SLHDSA_SIG] {
+            let mut lines: Vec<&str> = file.lines().collect();
+            let mut bin = Base64::decode_to_vec(lines[1]).unwrap();
+            assert_eq!(b64(&bin), lines[1]);
+            bin[..2].copy_from_slice(b"XX");
+            let line2 = b64(&bin);
+            lines[1] = &line2;
+            assert!(matches!(
+                Signature::decode(&lines.join("\n")),
+                Err(Error::UnsupportedAlgorithm)
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_signatures_are_rejected() {
+        let ed25519: Vec<&str> = ED25519_PREHASHED_SIG.lines().collect();
+        let slh_dsa: Vec<&str> = SLHDSA_SIG.lines().collect();
+        let ed25519_bin = Base64::decode_to_vec(ed25519[1]).unwrap();
+        let slh_dsa_bin = Base64::decode_to_vec(slh_dsa[1]).unwrap();
+        let missing_key_id = b64(&ed25519_bin[..9]);
+        let ed25519_too_short = b64(&ed25519_bin[..ed25519_bin.len() - 1]);
+        let ed25519_too_long = b64(&[&ed25519_bin[..], &[0]].concat());
+        let slh_dsa_too_short = b64(&slh_dsa_bin[..slh_dsa_bin.len() - 1]);
+        let slh_dsa_too_long = b64(&[&slh_dsa_bin[..], &[0]].concat());
+        let short_global_signature = b64(&[0; 63]);
+        let long_global_signature = b64(&[0; 65]);
+        for lines in [
+            &[ed25519[0], &missing_key_id, ed25519[2], ed25519[3]][..],
+            &[ed25519[0], &ed25519_too_short, ed25519[2], ed25519[3]],
+            &[ed25519[0], &ed25519_too_long, ed25519[2], ed25519[3]],
+            &[slh_dsa[0], &slh_dsa_too_short, slh_dsa[2]],
+            &[slh_dsa[0], &slh_dsa_too_long, slh_dsa[2]],
+            &ed25519[..3],
+            &[ed25519[0], ed25519[1], ed25519[2], &short_global_signature],
+            &[ed25519[0], ed25519[1], ed25519[2], &long_global_signature],
+            &slh_dsa[..2],
+            &[slh_dsa[0], slh_dsa[1], "timestamp:1770197043"],
+        ] {
+            assert!(matches!(
+                Signature::decode(&lines.join("\n")),
+                Err(Error::InvalidEncoding)
+            ));
+        }
+    }
+
+    #[test]
+    fn trusted_comments_are_kept_verbatim() {
+        let lines: Vec<&str> = SLHDSA_SIG.lines().collect();
+        for (line3, trusted_comment) in [
+            ("trusted comment: ", ""),
+            (
+                "trusted comment:  \tspaces and tabs\t ",
+                " \tspaces and tabs\t ",
+            ),
+        ] {
+            let signature = Signature::decode(&[lines[0], lines[1], line3].join("\n"))
+                .expect("Unable to decode the signature");
+            assert_eq!(signature.trusted_comment(), trusted_comment);
+        }
     }
 }
