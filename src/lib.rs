@@ -523,4 +523,26 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
 
         stream_verifier.finalize().expect("Signature didn't verify");
     }
+
+    const ED25519_PK: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const ED25519_LEGACY_SIG: &str = "untrusted comment: signature from minisign secret key
+RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=
+trusted comment: timestamp:1555779966\tfile:test
+QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
+
+    #[test]
+    fn legacy_ed25519_requires_allow_legacy() {
+        let public_key =
+            PublicKey::from_base64(ED25519_PK).expect("Unable to decode the public key");
+        let signature =
+            Signature::decode(ED25519_LEGACY_SIG).expect("Unable to decode the signature");
+        assert!(matches!(
+            public_key.verify(b"test", &signature, false),
+            Err(Error::UnexpectedAlgorithm)
+        ));
+        assert!(matches!(
+            public_key.verify_stream(&signature),
+            Err(Error::UnsupportedLegacyMode)
+        ));
+    }
 }
