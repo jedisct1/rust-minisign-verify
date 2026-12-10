@@ -113,6 +113,10 @@ use base64::{Base64, Decoder};
 
 use crate::crypto::blake2b::{Blake2b, BLAKE2B_OUTBYTES};
 use crate::crypto::ed25519;
+
+const SIGALG: [u8; 2] = *b"Ed";
+const SIGALG_PREHASHED: [u8; 2] = *b"ED";
+
 #[derive(Debug)]
 pub enum Error {
     /// The provided string couldn't be decoded properly
@@ -252,9 +256,9 @@ impl Signature {
         signature.copy_from_slice(&bin1[10..74]);
         let mut global_signature = [0u8; 64];
         global_signature.copy_from_slice(&bin2);
-        let is_prehashed = match (signature_algorithm[0], signature_algorithm[1]) {
-            (0x45, 0x64) => false,
-            (0x45, 0x44) => true,
+        let is_prehashed = match signature_algorithm {
+            SIGALG => false,
+            SIGALG_PREHASHED => true,
             _ => return Err(Error::UnsupportedAlgorithm),
         };
         Ok(Signature {
@@ -293,8 +297,8 @@ impl PublicKey {
         }
         let mut signature_algorithm = [0u8; 2];
         signature_algorithm.copy_from_slice(&bin[0..2]);
-        match (signature_algorithm[0], signature_algorithm[1]) {
-            (0x45, 0x64) | (0x45, 0x44) => {}
+        match signature_algorithm {
+            SIGALG | SIGALG_PREHASHED => {}
             _ => return Err(Error::UnsupportedAlgorithm),
         };
         let mut key_id = [0u8; 8];
