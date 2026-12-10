@@ -2,11 +2,15 @@
 
 A small, zero-dependencies Rust crate to verify [Minisign](https://jedisct1.github.io/minisign/) signatures.
 
+It supports the post-quantum SLH-DSA-SHA2-128s signatures introduced in Minisign 2, as well as classic Ed25519 signatures.
+The API is the same for both: existing code only needs to be given an SLH-DSA public key to verify SLH-DSA signatures.
+
 [API documentation](https://docs.rs/minisign-verify)
 
 ## Features
 
-* Verify signatures for both standard and pre-hashed modes
+* Verify post-quantum SLH-DSA-SHA2-128s signatures (Minisign 2)
+* Verify Ed25519 signatures for both standard and pre-hashed modes
 * Streaming verification for large files
 * No external dependencies
 * Simple, auditable code
@@ -89,7 +93,7 @@ loop {
 verifier.finalize().expect("Signature verification failed");
 ```
 
-Note that the streaming verification mode only works with pre-hashed signatures (the default in newer versions of Minisign).
+Note that the streaming verification mode works with SLH-DSA signatures and pre-hashed Ed25519 signatures (the default Ed25519 mode in newer versions of Minisign), but not with legacy Ed25519 signatures.
 
 ## Running Benchmarks
 

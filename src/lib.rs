@@ -6,7 +6,8 @@
 //!
 //! ## Features
 //!
-//! * Verify signatures for both standard and pre-hashed modes
+//! * Verify post-quantum SLH-DSA-SHA2-128s signatures (Minisign 2)
+//! * Verify Ed25519 signatures for both standard and pre-hashed modes
 //! * Streaming verification for large files
 //! * No external dependencies
 //! * Simple, auditable code
@@ -100,8 +101,7 @@
 //! verifier.finalize().expect("Signature verification failed");
 //! ```
 //!
-//! Note that the streaming verification mode only works with pre-hashed signatures
-//! (the default in newer versions of Minisign).
+//! Note that streaming verification works with SLH-DSA and pre-hashed Ed25519 signatures, but not with legacy Ed25519 signatures.
 
 mod base64;
 mod crypto;
@@ -191,8 +191,7 @@ impl From<io::Error> for Error {
 /// signatures. A public key can be created from a base64 string, read from a file,
 /// or parsed from a string in minisign.pub format.
 ///
-/// The public key contains an Ed25519 key, a key ID for signature matching,
-/// and optionally an untrusted comment.
+/// The public key contains an SLH-DSA-SHA2-128s or Ed25519 key, a key ID for signature matching, and optionally an untrusted comment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicKey {
     untrusted_comment: Option<String>,
@@ -206,7 +205,7 @@ pub struct PublicKey {
 /// This mode of operation allows for verification of large files by processing them
 /// in chunks, without having to load the entire file into memory.
 ///
-/// Note that this mode only works with pre-hashed signatures (not legacy mode).
+/// Note that this mode only works with SLH-DSA and pre-hashed Ed25519 signatures, not legacy ones.
 #[derive(Clone)]
 pub struct StreamVerifier<'a> {
     public_key: &'a PublicKey,
@@ -225,12 +224,13 @@ enum StreamHasher {
 ///
 /// This struct represents a Minisign signature, which contains:
 /// - An untrusted comment (usually identifies the key that created the signature)
-/// - The signature itself (Ed25519 signature of the message or its hash)
+/// - The signature itself
 /// - A trusted comment (usually contains timestamp and filename)
-/// - A global signature (Ed25519 signature of the signature and trusted comment)
-/// - A flag indicating if the signature was created in pre-hashed mode
 ///
-/// Pre-hashed mode is the default in newer versions of Minisign.
+/// SLH-DSA signatures (Minisign 2) cover the SHA-256 hash of the file and the trusted comment.
+///
+/// Ed25519 signatures cover the file or its BLAKE2b hash, and come with a global signature for the trusted comment.
+/// Hashing the file first (pre-hashed mode) is the default for Ed25519 in newer versions of Minisign.
 #[derive(Clone)]
 pub struct Signature {
     untrusted_comment: String,
@@ -301,7 +301,7 @@ impl Signature {
         })
     }
 
-    /// Load a Minisign signature from a `.sig` file
+    /// Load a Minisign signature from a file, such as a `.minisig` or `.minisig2` file
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
         let bin = fs::read_to_string(path)?;
         Signature::decode(&bin)
@@ -395,9 +395,10 @@ impl PublicKey {
         Ok(())
     }
 
-    /// Verify that `signature` is a valid signature for `bin` using this public
-    /// key `allow_legacy` should only be set to `true` in order to support
-    /// signatures made by older versions of Minisign.
+    /// Verify that `signature` is a valid signature for `bin` using this public key.
+    ///
+    /// `allow_legacy` should only be set to `true` to accept legacy (not pre-hashed) Ed25519 signatures made by older versions of Minisign.
+    /// It has no effect on SLH-DSA and pre-hashed Ed25519 signatures.
     pub fn verify(
         &self,
         bin: &[u8],

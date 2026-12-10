@@ -2,9 +2,9 @@
 name = "minisign-verify"
 version = "0.3.1"
 authors = ["Frank Denis <github@pureftpd.org>"]
-description = "Minisign signature verification for files and streams with Ed25519. A small Rust library with no external dependencies."
+description = "Minisign signature verification for files and streams with SLH-DSA (post-quantum) and Ed25519. A small Rust library with no external dependencies."
 readme = "README.md"
-keywords = ["minisign", "ed25519", "signatures", "verification", "streaming"]
+keywords = ["minisign", "slh-dsa", "ed25519", "signatures", "verification"]
 license = "MIT"
 repository = "https://github.com/jedisct1/rust-minisign-verify"
 categories = ["cryptography"]
