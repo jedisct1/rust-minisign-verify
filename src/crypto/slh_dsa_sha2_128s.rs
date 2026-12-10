@@ -1,3 +1,11 @@
+//! A small, self-contained verification-only SLH-DSA-SHA2-128s implementation
+//! (C) Eli Schwartz <eli [dot] jonathan [dot] schwartz [at] gmail [dot] com>, public domain
+
+#![allow(
+    non_snake_case,
+    non_upper_case_globals
+)]
+
 use super::sha256;
 use std::convert::TryInto;
 

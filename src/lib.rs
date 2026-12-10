@@ -475,7 +475,7 @@ impl StreamVerifier<'_> {
     /// Returns `Ok(())` if the signature is valid, or an error otherwise.
     pub fn finalize(&mut self) -> Result<(), Error> {
         if self.is_slh_dsa_sha2_128s {
-            let mut bin = self.slh_dsa_sha2_128s_hasher.finalize();
+            let bin = self.slh_dsa_sha2_128s_hasher.finalize();
             self.public_key.verify_slh_dsa_sha2_128s(&bin, self.signature)
         } else {
             let mut bin = vec![0u8; BLAKE2B_OUTBYTES];
