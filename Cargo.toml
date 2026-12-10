@@ -9,6 +9,7 @@ license = "MIT"
 repository = "https://github.com/jedisct1/rust-minisign-verify"
 categories = ["cryptography"]
 edition = "2018"
+rust-version = "1.80"
 include = ["/src/**/*.rs", "/README.md", "/LICENSE"]
 
 [profile.release]
