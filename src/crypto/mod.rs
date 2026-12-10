@@ -5,3 +5,4 @@ mod sha512;
 pub mod blake2b;
 pub mod ed25519;
 pub mod sha256;
+pub mod slh_dsa;
