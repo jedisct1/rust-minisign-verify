@@ -11,6 +11,7 @@ A small, zero-dependencies Rust crate to verify [Minisign](https://jedisct1.gith
 * No external dependencies
 * Simple, auditable code
 * Comprehensive error reporting
+* Support for post-quantum signatures (`SLH-DSA-SHA2-128s`)
 
 ## Basic Example
 
