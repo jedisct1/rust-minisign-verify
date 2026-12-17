@@ -200,6 +200,18 @@ pub struct PublicKey {
     key: [u8; 32],
 }
 
+/// A DetachedStreamVerifier to verify a signature against a data stream
+///
+/// This is similar to [`StreamVerifier`], except that the signature is not stored in the verifier,
+/// but provided when calling [`DetachedStreamVerifier::finalize`].
+///
+/// Note that this mode only works with SLH-DSA and pre-hashed Ed25519 signatures, not legacy ones.
+#[derive(Clone)]
+pub struct DetachedStreamVerifier<'a> {
+    public_key: &'a PublicKey,
+    hasher: StreamHasher,
+}
+
 /// A StreamVerifier to verify a signature against a data stream
 ///
 /// This mode of operation allows for verification of large files by processing them
@@ -208,9 +220,8 @@ pub struct PublicKey {
 /// Note that this mode only works with SLH-DSA and pre-hashed Ed25519 signatures, not legacy ones.
 #[derive(Clone)]
 pub struct StreamVerifier<'a> {
-    public_key: &'a PublicKey,
+    inner: DetachedStreamVerifier<'a>,
     signature: &'a Signature,
-    hasher: StreamHasher,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -451,25 +462,39 @@ impl PublicKey {
         if self.key_id != signature.key_id {
             return Err(Error::UnexpectedKeyId);
         }
-        let hasher = match signature.data {
-            SignatureData::SlhDsa(_) => StreamHasher::Sha256(sha256::Hash::new()),
-            SignatureData::Ed25519 {
-                is_prehashed: true, ..
-            } => StreamHasher::Blake2b(Blake2b::new(BLAKE2B_OUTBYTES)),
+        if matches!(
+            signature.data,
             SignatureData::Ed25519 {
                 is_prehashed: false,
                 ..
-            } => return Err(Error::UnsupportedLegacyMode),
-        };
+            }
+        ) {
+            return Err(Error::UnsupportedLegacyMode);
+        }
         Ok(StreamVerifier {
-            public_key: self,
+            inner: self.verify_stream_detached()?,
             signature,
+        })
+    }
+
+    /// Sets up a stream verifier that can be use iteratively.
+    ///
+    /// This is similar to [`Self::verify_stream`], except that the signature is not provided here,
+    /// but only needed when calling [`DetachedStreamVerifier::finalize`]
+    pub fn verify_stream_detached<'a>(&'a self) -> Result<DetachedStreamVerifier<'a>, Error> {
+        let hasher = match self.signature_algorithm {
+            SIGALG_SLHDSA => StreamHasher::Sha256(sha256::Hash::new()),
+            SIGALG | SIGALG_PREHASHED => StreamHasher::Blake2b(Blake2b::new(BLAKE2B_OUTBYTES)),
+            _ => return Err(Error::UnexpectedAlgorithm),
+        };
+        Ok(DetachedStreamVerifier {
+            public_key: self,
             hasher,
         })
     }
 }
 
-impl StreamVerifier<'_> {
+impl DetachedStreamVerifier<'_> {
     /// Update the verifier with a chunk of data
     ///
     /// This method can be called multiple times with different chunks of the file
@@ -487,20 +512,32 @@ impl StreamVerifier<'_> {
     /// It computes the final hash and verifies the signature.
     ///
     /// Returns `Ok(())` if the signature is valid, or an error otherwise.
-    pub fn finalize(&mut self) -> Result<(), Error> {
-        let trusted_comment = self.signature.trusted_comment();
-        match (&mut self.hasher, &self.signature.data) {
-            (StreamHasher::Sha256(hasher), SignatureData::SlhDsa(sig)) => self
+    pub fn finalize(&mut self, signature: &Signature) -> Result<(), Error> {
+        if self.public_key.key_id != signature.key_id {
+            return Err(Error::UnexpectedKeyId);
+        }
+        let trusted_comment = signature.trusted_comment();
+        match (
+            self.public_key.signature_algorithm,
+            &mut self.hasher,
+            &signature.data,
+        ) {
+            (SIGALG_SLHDSA, StreamHasher::Sha256(hasher), SignatureData::SlhDsa(sig)) => self
                 .public_key
                 .verify_slh_dsa(&hasher.finalize(), trusted_comment, sig),
             (
+                SIGALG | SIGALG_PREHASHED,
                 StreamHasher::Blake2b(hasher),
                 SignatureData::Ed25519 {
                     signature,
                     global_signature,
+                    is_prehashed,
                     ..
                 },
             ) => {
+                if !is_prehashed {
+                    return Err(Error::UnsupportedLegacyMode);
+                }
                 let mut bin = [0u8; BLAKE2B_OUTBYTES];
                 hasher.finalize(&mut bin);
                 self.public_key
@@ -508,6 +545,26 @@ impl StreamVerifier<'_> {
             }
             _ => Err(Error::UnexpectedAlgorithm),
         }
+    }
+}
+
+impl StreamVerifier<'_> {
+    /// Update the verifier with a chunk of data
+    ///
+    /// This method can be called multiple times with different chunks of the file
+    /// to be verified. The chunks will be hashed incrementally.
+    pub fn update(&mut self, buf: &[u8]) {
+        self.inner.update(buf)
+    }
+
+    /// Finalize the verification process
+    ///
+    /// This method must be called after all data has been processed with `update()`.
+    /// It computes the final hash and verifies the signature.
+    ///
+    /// Returns `Ok(())` if the signature is valid, or an error otherwise.
+    pub fn finalize(&mut self) -> Result<(), Error> {
+        self.inner.finalize(self.signature)
     }
 }
 
