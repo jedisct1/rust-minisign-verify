@@ -95,6 +95,19 @@ verifier.finalize().expect("Signature verification failed");
 
 Note that the streaming verification mode works with SLH-DSA signatures and pre-hashed Ed25519 signatures (the default Ed25519 mode in newer versions of Minisign), but not with legacy Ed25519 signatures.
 
+If the signature comes after the data, hash the data as you receive it, then check the signature at the end:
+
+```rust
+let mut prehasher = public_key.prehasher();
+for chunk in chunks {
+    prehasher.update(&chunk);
+}
+let signature = Signature::decode(signature)?;
+public_key.verify_prehashed(prehasher, &signature)?;
+```
+
+Don't trust the data until `verify_prehashed()` succeeds.
+
 ## Running Benchmarks
 
 To run the benchmarks:

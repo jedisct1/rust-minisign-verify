@@ -102,6 +102,23 @@
 //! ```
 //!
 //! Note that streaming verification works with SLH-DSA and pre-hashed Ed25519 signatures, but not with legacy Ed25519 signatures.
+//!
+//! If the signature comes after the data, hash the data as you receive it, then check the signature at the end:
+//!
+//! ```rust,no_run
+//! # use minisign_verify::{Error, PublicKey, Signature};
+//! # fn receive(public_key: PublicKey, chunks: Vec<Vec<u8>>, signature: &str) -> Result<(), Error> {
+//! let mut prehasher = public_key.prehasher();
+//! for chunk in chunks {
+//!     prehasher.update(&chunk);
+//! }
+//! let signature = Signature::decode(signature)?;
+//! public_key.verify_prehashed(prehasher, &signature)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Don't trust the data until `verify_prehashed()` succeeds.
 
 mod base64;
 mod crypto;
@@ -210,8 +227,14 @@ pub struct PublicKey {
 pub struct StreamVerifier<'a> {
     public_key: &'a PublicKey,
     signature: &'a Signature,
-    hasher: StreamHasher,
+    hasher: Prehasher,
 }
+
+/// Hashes data whose signature comes later
+///
+/// See [`PublicKey::prehasher`] and [`PublicKey::verify_prehashed`].
+#[derive(Clone)]
+pub struct Prehasher(StreamHasher);
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
@@ -464,8 +487,39 @@ impl PublicKey {
         Ok(StreamVerifier {
             public_key: self,
             signature,
-            hasher,
+            hasher: Prehasher(hasher),
         })
+    }
+
+    /// Start hashing data when you don't have its signature yet.
+    pub fn prehasher(&self) -> Prehasher {
+        Prehasher(match self.signature_algorithm {
+            SIGALG_SLHDSA => StreamHasher::Sha256(sha256::Hash::new()),
+            _ => StreamHasher::Blake2b(Blake2b::new(BLAKE2B_OUTBYTES)),
+        })
+    }
+
+    /// Check the signature of the data you gave to `prehasher`.
+    ///
+    /// Legacy Ed25519 signatures are not supported.
+    pub fn verify_prehashed(
+        &self,
+        prehasher: Prehasher,
+        signature: &Signature,
+    ) -> Result<(), Error> {
+        let mut verifier = self.verify_stream(signature)?;
+        verifier.hasher = prehasher;
+        verifier.finalize()
+    }
+}
+
+impl Prehasher {
+    /// Add the next chunk of data
+    pub fn update(&mut self, buf: &[u8]) {
+        match &mut self.0 {
+            StreamHasher::Blake2b(hasher) => hasher.update(buf),
+            StreamHasher::Sha256(hasher) => hasher.update(buf),
+        }
     }
 }
 
@@ -475,10 +529,7 @@ impl StreamVerifier<'_> {
     /// This method can be called multiple times with different chunks of the file
     /// to be verified. The chunks will be hashed incrementally.
     pub fn update(&mut self, buf: &[u8]) {
-        match &mut self.hasher {
-            StreamHasher::Blake2b(hasher) => hasher.update(buf),
-            StreamHasher::Sha256(hasher) => hasher.update(buf),
-        }
+        self.hasher.update(buf)
     }
 
     /// Finalize the verification process
@@ -489,7 +540,7 @@ impl StreamVerifier<'_> {
     /// Returns `Ok(())` if the signature is valid, or an error otherwise.
     pub fn finalize(&mut self) -> Result<(), Error> {
         let trusted_comment = self.signature.trusted_comment();
-        match (&mut self.hasher, &self.signature.data) {
+        match (&mut self.hasher.0, &self.signature.data) {
             (StreamHasher::Sha256(hasher), SignatureData::SlhDsa(sig)) => self
                 .public_key
                 .verify_slh_dsa(&hasher.finalize(), trusted_comment, sig),
@@ -728,6 +779,28 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
             stream_verifier.finalize(),
             Err(Error::InvalidSignature)
         ));
+    }
+
+    #[test]
+    fn verify_prehashed_stream() {
+        let ed25519_pk =
+            PublicKey::from_base64(ED25519_PK).expect("Unable to decode the public key");
+        let slh_dsa_pk =
+            PublicKey::from_base64(SLHDSA_PK).expect("Unable to decode the public key");
+        for (pk, other_pk, sig) in [
+            (&ed25519_pk, &slh_dsa_pk, ED25519_PREHASHED_SIG),
+            (&slh_dsa_pk, &ed25519_pk, SLHDSA_SIG),
+        ] {
+            let signature = Signature::decode(sig).expect("Unable to decode the signature");
+            let mut prehasher = pk.prehasher();
+            prehasher.update(b"test");
+            pk.verify_prehashed(prehasher, &signature)
+                .expect("Signature didn't verify");
+            assert!(matches!(
+                pk.verify_prehashed(other_pk.prehasher(), &signature),
+                Err(Error::UnexpectedAlgorithm)
+            ));
+        }
     }
 
     #[test]
